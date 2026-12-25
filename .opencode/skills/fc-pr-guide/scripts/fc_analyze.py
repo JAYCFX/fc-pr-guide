@@ -363,7 +363,7 @@ def analyze_file(path, overrides):
                 note = "(RM report_qor 为准)"
             else:
                 wns_use, tns_use = d["WNS"], d["TNS"]
-                note = "(compile-fusion 估计)"
+                note = "(日志 %s)" % k.strip()
             g = Gate("final WNS %s" % note, wns_use, overrides["wns"], dir_="ge")
             g1 = Gate("final TNS %s" % note, tns_use, overrides["tns"], dir_="ge")
             g2 = Gate("final MaxCapV", d["MaxCapV"], overrides["maxcapv"], fmt="{:.0f}", dir_="le")
