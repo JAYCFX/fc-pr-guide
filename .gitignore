@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+
+# FC 工程工作数据 (不随 skill 入库)
+layout_*/
+cs32k782_top.nlib/
+logs_fc/
+rpts_fc/
+qor_data/
+outputs_fc/
+work_dir/
+floorplan_explore/
+*.svf
+*.log
+*.rpt

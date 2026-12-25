@@ -73,12 +73,21 @@ class Gate:
 # ----------------------------------------------------------------------------
 
 QOR_RE = re.compile(
-    r"^([A-Za-z-]+(?:opt)?\s+(?:initial|final|route-global)\s+QoR\s+Summary)\s+"
+    r"^([A-Za-z-]+(?:\s+(?:initial|final|route-global|post-sizing))?\s+QoR\s+Summary)\s+"
     r"WNS\s+TNS.*$")
+# 数值列允许 '-' 占位符 (无 hold 分析时 WHV/THV/NHV 等为 '-')
+_Q = r"([-\d.]+)"
 QOR_VAL_RE = re.compile(
-    r"^([A-Za-z-]+(?:opt)?\s+(?:initial|final|route-global)\s+QoR\s+Summary)\s+"
-    r"([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+(\d+)\s+([-\d.]+)\s+([-\d.]+)\s+(\d+)\s+"
-    r"(\d+)\s+(\d+)\s+([-\d.]+)\s+([-\d.]+)\s+(\d+)")
+    r"^([A-Za-z-]+(?:\s+(?:initial|final|route-global|post-sizing))?\s+QoR\s+Summary)\s+"
+    + r"\s+".join([_Q] * 12))
+
+
+def _num(s):
+    return float(s) if s not in ("-", "", "~") else 0.0
+
+
+def _intnum(s):
+    return int(float(s)) if s not in ("-", "", "~") else 0
 
 
 def parse_qor(lines):
@@ -88,19 +97,20 @@ def parse_qor(lines):
         m = QOR_VAL_RE.match(ln.strip())
         if m:
             phase = m.group(1)
+            g = m.groups()[1:]
             res.append((phase, {
-                "WNS": float(m.group(2)),
-                "TNS": float(m.group(3)),
-                "R2RTNS": float(m.group(4)),
-                "NSV": int(m.group(5)),
-                "WHV": float(m.group(6)),
-                "THV": float(m.group(7)),
-                "NHV": int(m.group(8)),
-                "MaxTrnV": int(m.group(9)),
-                "MaxCapV": int(m.group(10)),
-                "Leakage": float(m.group(11)),
-                "Area": float(m.group(12)),
-                "InstCnt": int(m.group(13)),
+                "WNS": _num(g[0]),
+                "TNS": _num(g[1]),
+                "R2RTNS": _num(g[2]),
+                "NSV": _intnum(g[3]),
+                "WHV": _num(g[4]),
+                "THV": _num(g[5]),
+                "NHV": _intnum(g[6]),
+                "MaxTrnV": _intnum(g[7]),
+                "MaxCapV": _intnum(g[8]),
+                "Leakage": _num(g[9]),
+                "Area": _num(g[10]),
+                "InstCnt": _intnum(g[11]),
             }))
     return res
 
@@ -184,20 +194,115 @@ def parse_scenario(lines):
 
 
 # ----------------------------------------------------------------------------
+# RM 流程的 rpts_fc/<stage>/proc_qor 与 report_qor 解析
+#   proc_qor 行:  REGOUT(func_cmax_ss_0p99v_m40c_setup)  -104.031  -1929.3  47  7MHz  ~  ~  ~
+#   report_qor 段: Scenario 'x' / Timing Path Group 'y' / 字段对
+# ----------------------------------------------------------------------------
+
+PROC_QOR_ROW_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)\s+"
+    r"([-\d.]+)\s+([-\d.]+)\s+(\d+)\s+([-\d.]+[A-Za-z]*)\s+"
+    r"([-~.\d]+)\s+([-~.\d]+)\s+([-~.\d]+)")
+
+
+def parse_proc_qor(lines):
+    """解析 RM proc_qor: 返回 [(group, scenario, wns, tns, nvp, freq)] 仅取违例行"""
+    rows = []
+    for ln in lines:
+        m = PROC_QOR_ROW_RE.match(ln.strip())
+        if not m:
+            continue
+        grp, scen, wns, tns, nvp, freq = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+        rows.append((grp, scen, float(wns), float(tns), int(nvp), freq))
+    return rows
+
+
+REPORT_QOR_BLOCK_RE = re.compile(
+    r"Scenario\s+'([^']+)'\s*\n\s*Timing Path Group\s+'([^']+)'\s*\n-+\n(.*?)(?=\nScenario|\Z)",
+    re.S)
+
+
+def parse_report_qor(lines):
+    """解析 report_qor 的 Scenario/Path Group 块, 返回 [(scenario, group, wns, tns, nvp)]"""
+    txt = "\n".join(lines)
+    rows = []
+    for m in REPORT_QOR_BLOCK_RE.finditer(txt):
+        scen, grp, body = m.group(1), m.group(2), m.group(3)
+        def num(k):
+            mm = re.search(rf"{k}:\s*(-?[\d.]+)", body)
+            return float(mm.group(1)) if mm else None
+        wns = num("Critical Path Slack")
+        tns = num("Total Negative Slack")
+        nvp = num("No. of Violating Paths")
+        if wns is not None:
+            rows.append((scen, grp, wns, tns or 0.0, int(nvp or 0)))
+    return rows
+
+
+def summarize_qor_blocks(rows):
+    """从 report_qor/proc_qor 行集合出 per-scenario 与整体汇总。
+    返回 (summary_dict, issues)"""
+    if not rows:
+        return None, []
+    worst = min(rows, key=lambda r: r[2])
+    tot_tns = sum(r[3] for r in rows)
+    tot_nvp = sum(r[4] for r in rows)
+    issues = []
+    if worst[2] < 0:
+        issues.append("时序未收敛: 最差 WNS=%.3f (%s/%s), TNS=%.3f, NVP=%d" % (
+            worst[2], worst[0], worst[1], tot_tns, tot_nvp))
+    # per-scenario 汇总
+    by_scen = {}
+    for scen, grp, wns, tns, nvp in rows:
+        s = by_scen.setdefault(scen, {"wns": wns, "tns": tns, "nvp": nvp, "worst_group": grp, "n": 1})
+        if wns < s["wns"]:
+            s["wns"], s["worst_group"] = wns, grp
+        s["tns"] += tns
+        s["nvp"] += nvp
+        s["n"] += 1
+    summary = {
+        "worst": {"group": worst[1], "scenario": worst[0], "wns": worst[2],
+                  "tns": worst[3], "nvp": worst[4]},
+        "total_tns": tot_tns,
+        "total_nvp": tot_nvp,
+        "n_groups": len(rows),
+        "by_scenario": {k: {"wns": v["wns"], "tns": round(v["tns"], 3),
+                            "nvp": v["nvp"], "worst_group": v["worst_group"]}
+                        for k, v in by_scen.items()},
+    }
+    return summary, issues
+
+
+# ----------------------------------------------------------------------------
 # 阶段识别
 # ----------------------------------------------------------------------------
 
+def _strip_tcl(line):
+    """剥离 Tcl 注释(;# ...)与字符串字面量, 只留命令骨架, 避免 RM 脚本
+    变量/注释内容污染命令 marker 检测。"""
+    line = re.sub(r";#.*$", "", line)          # 去注释
+    line = re.sub(r'"[^"]*"|\'[^\']*\'', "", line)  # 去字符串
+    return line
+
+
 def detect_stage(lines):
-    """根据日志内容推断当前流程已执行到哪个阶段。"""
-    joined = "\n".join(lines)
+    """根据日志内容推断当前流程已执行到哪个阶段。
+    只在"命令骨架"上匹配 marker, 忽略注释/字符串里的同名词。"""
+    joined = "\n".join(_strip_tcl(l) for l in lines)
     markers = [
-        ("signoff", ["signoff_check_drc", "signoff_check_design", "report_rail_qor"]),
-        ("route_opt", ["route_opt", "Route-opt", "Route-opt initial QoR"]),
-        ("route", ["route_auto", "route_global", "route_detail", "route_track", "Route"]),
-        ("cts", ["clock_opt", "Clock-opt", "CTS QoR", "synthesize_clock_trees"]),
-        ("place", ["place_opt", "Place-opt", "Place-opt final QoR"]),
-        ("floorplan", ["initialize_floorplan", "floorplan", "create_pg_"]),
-        ("import", ["elaborate", "link_block", "read_verilog"]),
+        ("signoff", ["signoff_check_drc", "signoff_check_design", "report_rail_qor",
+                     "signoff_fix_drc", "signoff_eco_drc"]),
+        ("route_opt", ["route_opt", "Route-opt", "Route-opt initial QoR",
+                       "post_route_opt"]),
+        ("route", ["route_auto", "route_global", "route_detail", "route_track",
+                   "create_route_guide", "-route"]),
+        ("cts", ["clock_opt", "Clock-opt", "CTS QoR", "synthesize_clock_trees",
+                 "clock_opt_opto"]),
+        ("place", ["place_opt", "Place-opt", "Place-opt final QoR",
+                   "compile_fusion", "final_place"]),
+        ("floorplan", ["initialize_floorplan", "create_floorplan", "create_pg_",
+                       "create_placement", "place_io"]),
+        ("import", ["elaborate", "link_block", "check_design", "read_verilog", "read_sdc"]),
     ]
     order = ["import", "floorplan", "place", "cts", "route", "route_opt", "signoff"]
     found = []
@@ -231,19 +336,36 @@ def analyze_file(path, overrides):
     warn, err, flow_msgs = parse_msgs(lines)
     scen, scen_n = parse_scenario(lines)
 
+    # RM 流程的 proc_qor / report_qor 独立解析 (时序结论的主来源之一)
+    rm_rows = parse_report_qor(lines)
+    if not rm_rows:
+        rm_rows = [(r[1], r[0], r[2], r[3], r[4]) for r in parse_proc_qor(lines)]
+    rm_summary, rm_issues = summarize_qor_blocks(rm_rows)
+    if rm_summary:
+        out["rm_qor"] = rm_summary
+        out["issues"] = list(rm_issues)  # 先挂上, 后面 issues 逻辑会合并
+
     # ---- QoR 汇总(取每个阶段最后一次出现的行) ----
     qor_last = {}
     for phase, d in qor:
         qor_last[phase] = d
     if qor_last:
         out["qor"] = qor_last
-        # 最终 QoR: 取流程中最靠后的 final
+        # 最终 QoR: 取流程中最靠后的 final; 但若存在 RM report_qor 权威时序,
+        # 以其 WNS/TNS 为准 (compile-fusion 的 "final" 是优化器估计, 会失真)
         finals = {k: v for k, v in qor_last.items() if "final" in k}
         if finals:
             k = sorted(finals.keys())[-1]
             d = finals[k]
-            g = Gate("final WNS", d["WNS"], overrides["wns"], dir_="ge")
-            g1 = Gate("final TNS", d["TNS"], overrides["tns"], dir_="ge")
+            if rm_summary:
+                wns_use = rm_summary["worst"]["wns"]
+                tns_use = rm_summary["worst"]["tns"]
+                note = "(RM report_qor 为准)"
+            else:
+                wns_use, tns_use = d["WNS"], d["TNS"]
+                note = "(compile-fusion 估计)"
+            g = Gate("final WNS %s" % note, wns_use, overrides["wns"], dir_="ge")
+            g1 = Gate("final TNS %s" % note, tns_use, overrides["tns"], dir_="ge")
             g2 = Gate("final MaxCapV", d["MaxCapV"], overrides["maxcapv"], fmt="{:.0f}", dir_="le")
             out["gates"]["final_qor"] = [str(g), str(g1), str(g2)]
 
@@ -283,13 +405,21 @@ def analyze_file(path, overrides):
         "OPT-902": "优化器相关(查 fc_doc.py msg OPT-902 获取 WHAT NEXT)。",
         "RTLA-020": "寄存器可能是 constant, 检查 RTL/扫描链 dummy。",
         "ZRT-740": "端口未摆放会影响布线。检查 top 端口/IO 摆放 (place_io / pin 约束)。",
+        "UPF-071": "connect_supply_net 指定的 PG 端口/叶子 pin 不存在或不可连接。检查 UPF 中 -ports 路径与网表层级/实例名是否一致(宏端口常因通配或层级变化失配), 以及该宏单元是否已实例化。",
+        "UPF-097": "power cell 未关联 power strategy 或 supply net。检查其 load 与 switch/retention/isolation 策略声明。",
+        "MV-009": "PG pin 的 supply net 无法确定。用 connect_supply_net / set_domain_supply_net 补全电源意图后再跑 check_pg_connectivity。",
+        "MV-050": "信号 pin 的相关 supply net 无法确定(上游 MV-009 级联)。修复 PG pin 连接后即消失。",
+        "GRF-014": "generated clock 与 master clock 之间无传播路径, source latency 置 0。检查 create_generated_clock 的 master_pin/divide_by 与网表连接。",
+        "ABS-009": "顶层与子块 abstract 约束不一致。更新子块约束并重建 abstract(create_block_abstract)。",
+        "PLACE-062": "cell 无法满足摆放约束(硬性 move bound/blockage 冲突)。检查 AN/天线 cell 的 PAD 区与宏遮挡、congestion 热点软约束。",
+        "CSTR-032": "参考库中存在多个版本的 operating condition。用 -lib 指定或统一库版本。",
     }
 
     # 1. QoR 退化: 比较 initial 与 final
     qor_names = list(qor_last.keys()) if qor_last else []
     pairs = {}
     for ph in qor_names:
-        base = ph.replace("final", "").replace("initial", "").strip()
+        base = re.sub(r"(initial|final|post-sizing|route-global)", "", ph).strip()
         if "final" in ph:
             pairs.setdefault(base, {})["final"] = qor_last[ph]
         if "initial" in ph:
@@ -297,7 +427,7 @@ def analyze_file(path, overrides):
     for base, d in pairs.items():
         if "initial" in d and "final" in d:
             wns_i, wns_f = d["initial"]["WNS"], d["final"]["WNS"]
-            if wns_f < wns_i - 0.005:
+            if wns_f < wns_i - 0.01:
                 issues.append("QoR 退化: %s 的 WNS 从 %.4f 掉到 %.4f" % (base, wns_i, wns_f))
             mc_i, mc_f = d["initial"]["MaxCapV"], d["final"]["MaxCapV"]
             if mc_f > mc_i:
@@ -318,12 +448,36 @@ def analyze_file(path, overrides):
         issues.append("存在 Error 级消息: %s (逐一用 fc_doc.py msg <码> 查 WHAT NEXT)"
                       % ", ".join("%s x%d" % kv for kv in err.most_common(5)))
 
+    # 4.5 命令失败归因: "Error: problem in <CMD>" 上下文聚合
+    cmd_fail = Counter()
+    for i, ln in enumerate(lines):
+        m = re.search(r"Error:\s+problem in\s+([\w_]+)", ln)
+        if m:
+            # 向上找最近的警告/具体失败对象, 取 1 行
+            ctx = ""
+            for j in range(i - 1, max(-1, i - 4), -1):
+                prev = lines[j].strip()
+                if prev.startswith("Warning:") or prev.startswith("Error:"):
+                    ctx = prev[:110]
+                    break
+            cmd_fail[(m.group(1), ctx)] += 1
+    if cmd_fail:
+        top = cmd_fail.most_common(5)
+        issues.append("命令失败: %s" % "; ".join(
+            "%s x%d%s" % (k[0], n, (" ← " + k[1]) if k[1] else "") for k, n in top))
+
     # 5. 拥塞热点
     both = [c for c in cong if c[1] == "Both Dirs"]
     if both:
         mx = max(c[3] for c in both)
         if mx >= 25:
             issues.append("拥塞热点存在: 单 GRC overflow 最大 %d" % mx)
+
+    # 6. RM QoR (proc_qor/report_qor) 的时序结论合并进来
+    if rm_summary and not issues:
+        issues = list(rm_issues)
+    else:
+        issues = list(rm_issues) + issues
 
     out["issues"] = issues
     return out
@@ -348,6 +502,17 @@ def print_report(res, overrides):
             print("  %-38s WNS=%.4f TNS=%.4f NSV=%d MaxTrnV=%d MaxCapV=%d  Area=%.1f Inst=%d" % (
                 phase, d["WNS"], d["TNS"], d["NSV"], d["MaxTrnV"], d["MaxCapV"],
                 d["Area"], d["InstCnt"]))
+    # RM QoR (proc_qor / report_qor)
+    if res.get("rm_qor"):
+        rm = res["rm_qor"]
+        w = rm["worst"]
+        print("\n-- RM QoR (proc_qor/report_qor, {} 个 path group) --".format(rm["n_groups"]))
+        print("  最差: {:<12} {:<40} WNS={:>9.3f} TNS={:>10.3f} NVP={}".format(
+            w["group"], w["scenario"], w["wns"], w["tns"], w["nvp"]))
+        print("  合计: TNS={:.3f}  NVP={}".format(rm["total_tns"], rm["total_nvp"]))
+        for scen, s in rm["by_scenario"].items():
+            print("  [场景] {:<44} WNS={:>9.3f} TNS={:>10.3f} NVP={:<6} 最差组={}".format(
+                scen, s["wns"], s["tns"], s["nvp"], s["worst_group"]))
     for gl in res.get("gates", {}).values() if isinstance(res.get("gates"), dict) else []:
         for s in gl:
             print("  [门禁] " + s)
@@ -409,7 +574,14 @@ def main():
     files = list(args.files)
     if args.dir:
         for pat in ("*.log", "*.rpt", "*.log.gz.tmp"):
-            files += sorted(glob.glob(os.path.join(args.dir, "**", pat), recursive=True))
+            for f in glob.glob(os.path.join(args.dir, "**", pat), recursive=True):
+                if os.path.isfile(f) and f not in files:
+                    files.append(f)
+        # RM 流程的 QoR 数据文件 (proc_qor / report_qor / qor.csv)
+        for name in ("proc_qor", "report_qor", "qor.csv"):
+            for f in glob.glob(os.path.join(args.dir, "**", name), recursive=True):
+                if os.path.isfile(f) and f not in files:
+                    files.append(f)
     if not files:
         files = sorted(glob.glob("*.log")) + sorted(glob.glob("*.rpt"))
     if not files:
